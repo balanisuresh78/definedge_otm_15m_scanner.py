@@ -58,40 +58,54 @@ APP_PASSWORD = (
 ).strip()
 
 IST = pytz.timezone("Asia/Kolkata")
-MEMORY_FILE = "bbw_30m_memory.json"
+MEMORY_FILE = "bbw_scanner_memory.json"
 PLOT_DIR = "bbw_plots"
 
 # ==============================================================================
-# 2. STRATEGY PARAMETERS (30m BB(20, 2, EMA) WIDTH % -> 50 / 100 BAR LOW)
+# 2. STRATEGY & TIMEFRAME CONFIGURATION
 # ==============================================================================
-DATA_SEGMENT = os.environ.get("DATA_SEGMENT", "NFO").upper()  # "NFO" (Near-Month Futures) or "NSE" (Spot)
-TIMEFRAME_MINUTES = 30
+DATA_SEGMENT = os.environ.get("DATA_SEGMENT", "NFO").strip().upper()  # "NFO" or "NSE"
+RAW_TF = os.environ.get("TIMEFRAME", "30m").strip().upper()
+TIMEFRAME = {"30M": "30m", "130M": "130m", "DAILY": "DAILY", "1D": "DAILY"}.get(RAW_TF, "30m")
+
 BB_PERIOD = 20
 BB_STD_MULT = 2.0
 LOOKBACK_LOW_SHORT = 50
 LOOKBACK_LOW_LONG = 100
+MIN_BARS_FULL = BB_PERIOD + LOOKBACK_LOW_LONG   # 120 bars for full 100-bar low + EMA(20)
+MIN_BARS_SHORT = BB_PERIOD + LOOKBACK_LOW_SHORT # 70 bars minimum for 50-bar low
 
-# 30 calendar days (~20 trading days = ~260 bars of 30m -> full EMA(20) + 100-bar window)
-LOOKBACK_DAYS_1M = 30
-PLOT_BARS_WINDOW = 120          # Bars displayed in each chart
-MAX_INLINE_EMAIL_PLOTS = 6      # Top N tightest squeezes embedded inline in Gmail (all saved to bbw_plots/)
+PLOT_BARS_WINDOW = 120
+MAX_INLINE_EMAIL_PLOTS = 6
 
-# All 13 Daily 30-Minute Candle Close Checkpoints (09:15 origin + 10s buffer)
-SCAN_CHECKPOINTS_IST = [
-    dtime(9, 45, 10),
-    dtime(10, 15, 10),
-    dtime(10, 45, 10),
-    dtime(11, 15, 10),
-    dtime(11, 45, 10),
-    dtime(12, 15, 10),
-    dtime(12, 45, 10),
-    dtime(13, 15, 10),
-    dtime(13, 45, 10),
-    dtime(14, 15, 10),
-    dtime(14, 45, 10),
-    dtime(15, 15, 10),
-    dtime(15, 30, 10),
-]
+TF_SETTINGS = {
+    "30m": {
+        "minutes": 30,
+        "lookback_days": 30,
+        "checkpoints": [
+            dtime(9, 45, 10), dtime(10, 15, 10), dtime(10, 45, 10), dtime(11, 15, 10),
+            dtime(11, 45, 10), dtime(12, 15, 10), dtime(12, 45, 10), dtime(13, 15, 10),
+            dtime(13, 45, 10), dtime(14, 15, 10), dtime(14, 45, 10), dtime(15, 15, 10),
+            dtime(15, 30, 10),
+        ],
+    },
+    "130m": {
+        "minutes": 130,
+        "lookback_days": 85,   # ~58 trading days = ~174 bars of 130m
+        "checkpoints": [
+            dtime(11, 25, 10),  # Bar 1: 09:15 - 11:25
+            dtime(13, 35, 10),  # Bar 2: 11:25 - 13:35
+            dtime(15, 30, 10),  # Bar 3: 13:35 - 15:30
+        ],
+    },
+    "DAILY": {
+        "minutes": None,
+        "lookback_days": 260,  # ~175 trading days -> full EMA(20) + 100-bar daily low
+        "checkpoints": [
+            dtime(15, 31, 10),  # Post-close daily bar scan
+        ],
+    },
+}
 
 SESSION_CACHE = {"key": "", "date": ""}
 
@@ -104,14 +118,15 @@ HTTP_SESSION.mount("http://", adapter)
 # 3. MEMORY & DEFINEDGE API HELPERS
 # ==============================================================================
 def load_memory():
-    default_mem = {"last_scanned_30m_bar": ""}
     if os.path.exists(MEMORY_FILE):
         try:
             with open(MEMORY_FILE, "r") as f:
-                default_mem.update(json.load(f))
+                data = json.load(f)
+                if isinstance(data, dict):
+                    return data
         except Exception as e:
             print(f"⚠️ Memory read warning: {e}", flush=True)
-    return default_mem
+    return {}
 
 def save_memory(mem):
     try:
@@ -189,7 +204,7 @@ def load_definedge_fno_tokens():
     return eq_map, fut_map
 
 def fetch_definedge_1m_chunked(segment, token, start_dt, end_dt):
-    """Fetches 1m bars in <=20-day chunks so 30+ calendar days load cleanly."""
+    """Fetches 1m bars in <=20-day chunks for 30m and 130m resampling."""
     parts = []
     cur = start_dt
     while cur < end_dt:
@@ -223,7 +238,7 @@ def fetch_definedge_1m_chunked(segment, token, start_dt, end_dt):
                         parts.append(df[["open", "high", "low", "close", "volume"]].dropna())
                 break
             except Exception:
-                time.sleep(0.8)
+                time.sleep(0.6)
         cur = nxt + timedelta(minutes=1)
 
     if not parts:
@@ -231,20 +246,59 @@ def fetch_definedge_1m_chunked(segment, token, start_dt, end_dt):
     full = pd.concat(parts).sort_index()
     return full[~full.index.duplicated(keep="last")].between_time("09:15", "15:29")
 
-# ==============================================================================
-# 4. 30m RESAMPLING, BB(20, 2, EMA) WIDTH % & 50/100-BAR LOW EVALUATION
-# ==============================================================================
-def get_30m_bar_close_dt(bar_start_ts):
-    eod = bar_start_ts.replace(hour=15, minute=30, second=0, microsecond=0)
-    return min(bar_start_ts + timedelta(minutes=TIMEFRAME_MINUTES), eod)
+def fetch_definedge_daily(segment, token, start_dt, end_dt, now_ist):
+    """Fetches daily OHLCV bars in a single request and excludes incomplete live daily bars before 15:25 IST."""
+    url = (
+        f"https://data.definedgesecurities.com/sds/history/{segment}/{token}/day/"
+        f"{start_dt.strftime('%d%m%Y0000')}/{end_dt.strftime('%d%m%Y1530')}"
+    )
+    for attempt in range(1, 3):
+        session_key = get_definedge_session_key(force_refresh=(attempt > 1))
+        try:
+            resp = HTTP_SESSION.get(url, headers={"Authorization": session_key}, timeout=20)
+            if resp.status_code == 401:
+                continue
+            if resp.status_code != 200 or not resp.text.strip():
+                return pd.DataFrame()
 
-def resample_30m_completed(df_1m, now_ist):
+            df = pd.read_csv(
+                io.StringIO(resp.text.strip()),
+                header=None,
+                names=["datetime", "open", "high", "low", "close", "volume", "oi"],
+                dtype=str,
+            )
+            if df.empty:
+                return pd.DataFrame()
+
+            raw_d = df["datetime"].astype(str).str.strip().str[:8]
+            df["datetime"] = pd.to_datetime(raw_d, format="%d%m%Y", errors="coerce")
+            df = df.dropna(subset=["datetime"]).set_index("datetime").sort_index()
+            df.index = df.index.tz_localize(IST)
+
+            for col in ["open", "high", "low", "close", "volume"]:
+                df[col] = pd.to_numeric(df[col], errors="coerce")
+            df["volume"] = df["volume"].fillna(0)
+            df = df[["open", "high", "low", "close", "volume"]].dropna()
+            df = df[~df.index.duplicated(keep="last")]
+
+            # Exclude today's unfinished daily bar if scanned before 15:25 IST
+            if now_ist.time() < dtime(15, 25):
+                df = df[df.index.date < now_ist.date()]
+            return df
+        except Exception:
+            time.sleep(0.6)
+    return pd.DataFrame()
+
+# ==============================================================================
+# 4. RESAMPLING & BB(20, 2, EMA) WIDTH % EVALUATION (30m / 130m / DAILY)
+# ==============================================================================
+def resample_intraday_completed(df_1m, minutes, now_ist):
     if df_1m.empty:
         return pd.DataFrame()
     chunks = []
     for _, group in df_1m.groupby(df_1m.index.date):
         bars = group.resample(
-            f"{TIMEFRAME_MINUTES}min",
+            f"{minutes}min",
             origin="start_day",
             offset="9h15min",
             label="left",
@@ -264,35 +318,63 @@ def resample_30m_completed(df_1m, now_ist):
     out = pd.concat(chunks).sort_index()
     today_date = now_ist.date()
     if (out.index.date == today_date).any():
-        completed_mask = [
-            (ts.date() < today_date) or (now_ist >= get_30m_bar_close_dt(ts))
-            for ts in out.index
-        ]
+        completed_mask = []
+        for ts in out.index:
+            eod = ts.replace(hour=15, minute=30, second=0, microsecond=0)
+            close_dt = min(ts + timedelta(minutes=minutes), eod)
+            completed_mask.append((ts.date() < today_date) or (now_ist >= close_dt))
         out = out[completed_mask]
     return out
 
-def evaluate_bbw_30m(symbol, contract_name, df_1m, now_ist):
-    df_30 = resample_30m_completed(df_1m, now_ist)
-    if len(df_30) < BB_PERIOD + LOOKBACK_LOW_SHORT:
+def load_tf_bars(sym, eq_map, fut_map, start_dt, now_ist):
+    """Loads completed OHLCV bars for TIMEFRAME, with automatic NSE fallback if NFO lacks 120 bars."""
+    cfg = TF_SETTINGS[TIMEFRAME]
+    primary_seg = DATA_SEGMENT
+    primary_info = (fut_map if primary_seg == "NFO" else eq_map).get(sym)
+    fallback_info = eq_map.get(sym) if primary_seg == "NFO" else None
+
+    def _fetch_for(seg, info):
+        if not info:
+            return pd.DataFrame()
+        if TIMEFRAME == "DAILY":
+            return fetch_definedge_daily(seg, info["token"], start_dt, now_ist, now_ist)
+        df_1m = fetch_definedge_1m_chunked(seg, info["token"], start_dt, now_ist)
+        return resample_intraday_completed(df_1m, cfg["minutes"], now_ist)
+
+    df_tf = _fetch_for(primary_seg, primary_info)
+    src_label = primary_seg
+
+    # Single near-month NFO contracts often have <120 daily/130m bars; fall back to continuous NSE Spot
+    if len(df_tf) < MIN_BARS_FULL and fallback_info is not None:
+        df_fb = _fetch_for("NSE", fallback_info)
+        if len(df_fb) > len(df_tf):
+            df_tf = df_fb
+            src_label = "NSE*"
+
+    return df_tf, src_label
+
+def evaluate_bbw(symbol, df_tf, src_label):
+    if len(df_tf) < MIN_BARS_SHORT:
         return None
 
-    close = df_30["close"].astype(float)
+    close = df_tf["close"].astype(float)
     ema20 = close.ewm(span=BB_PERIOD, adjust=False).mean()
     std20 = close.rolling(window=BB_PERIOD, min_periods=BB_PERIOD).std(ddof=0)
     upper = ema20 + BB_STD_MULT * std20
     lower = ema20 - BB_STD_MULT * std20
     bbw_pct = ((upper - lower) / ema20.replace(0.0, np.nan)) * 100.0
 
-    df_30["ema20"] = ema20
-    df_30["upper"] = upper
-    df_30["lower"] = lower
-    df_30["bbw_pct"] = bbw_pct
-    df_30["low_50"] = bbw_pct.rolling(window=LOOKBACK_LOW_SHORT, min_periods=LOOKBACK_LOW_SHORT).min()
-    df_30["low_100"] = bbw_pct.rolling(window=LOOKBACK_LOW_LONG, min_periods=LOOKBACK_LOW_LONG).min()
+    df_tf = df_tf.copy()
+    df_tf["ema20"] = ema20
+    df_tf["upper"] = upper
+    df_tf["lower"] = lower
+    df_tf["bbw_pct"] = bbw_pct
+    df_tf["low_50"] = bbw_pct.rolling(window=LOOKBACK_LOW_SHORT, min_periods=LOOKBACK_LOW_SHORT).min()
+    df_tf["low_100"] = bbw_pct.rolling(window=LOOKBACK_LOW_LONG, min_periods=LOOKBACK_LOW_LONG).min()
 
-    cur_bbw = float(df_30["bbw_pct"].iloc[-1])
-    cur_l50 = float(df_30["low_50"].iloc[-1])
-    cur_l100 = float(df_30["low_100"].iloc[-1]) if pd.notna(df_30["low_100"].iloc[-1]) else np.nan
+    cur_bbw = float(df_tf["bbw_pct"].iloc[-1])
+    cur_l50 = float(df_tf["low_50"].iloc[-1])
+    cur_l100 = float(df_tf["low_100"].iloc[-1]) if pd.notna(df_tf["low_100"].iloc[-1]) else np.nan
 
     if np.isnan(cur_bbw) or np.isnan(cur_l50):
         return None
@@ -303,18 +385,21 @@ def evaluate_bbw_30m(symbol, contract_name, df_1m, now_ist):
     if not (hit_50 or hit_100):
         return None
 
-    # Prior 50-bar / 100-bar minimums excluding current bar (for context)
     prev_50_min = float(bbw_pct.iloc[-LOOKBACK_LOW_SHORT:-1].min())
-    prev_100_min = float(bbw_pct.iloc[-LOOKBACK_LOW_LONG:-1].min()) if len(df_30) >= BB_PERIOD + LOOKBACK_LOW_LONG else np.nan
+    prev_100_min = float(bbw_pct.iloc[-LOOKBACK_LOW_LONG:-1].min()) if len(df_tf) >= MIN_BARS_FULL else np.nan
     cur_close = float(close.iloc[-1])
     cur_ema = float(ema20.iloc[-1])
     ema_bias = "Above EMA20" if cur_close >= cur_ema else "Below EMA20"
-    bar_iso = df_30.index[-1].strftime("%Y-%m-%d %H:%M")
+    bar_label = (
+        df_tf.index[-1].strftime("%Y-%m-%d")
+        if TIMEFRAME == "DAILY"
+        else df_tf.index[-1].strftime("%Y-%m-%d %H:%M")
+    )
 
     return {
         "symbol": symbol,
-        "contract_name": contract_name,
-        "bar_30m_iso": bar_iso,
+        "src_label": src_label,
+        "bar_iso": bar_label,
         "alert_tier": "100-BAR LOW" if hit_100 else "50-BAR LOW",
         "hit_100": hit_100,
         "hit_50": hit_50,
@@ -326,7 +411,7 @@ def evaluate_bbw_30m(symbol, contract_name, df_1m, now_ist):
         "prev_50_min": round(prev_50_min, 3),
         "prev_100_min": round(prev_100_min, 3) if not np.isnan(prev_100_min) else None,
         "ema_bias": ema_bias,
-        "df_plot": df_30.tail(PLOT_BARS_WINDOW).copy(),
+        "df_plot": df_tf.tail(PLOT_BARS_WINDOW).copy(),
     }
 
 # ==============================================================================
@@ -336,22 +421,23 @@ def save_bbw_plot(hit_rec, out_dir=PLOT_DIR):
     os.makedirs(out_dir, exist_ok=True)
     df = hit_rec["df_plot"]
     x = np.arange(len(df))
-    labels = [ts.strftime("%d-%b %H:%M") for ts in df.index]
+    lbl_fmt = "%d-%b-%y" if TIMEFRAME == "DAILY" else "%d-%b %H:%M"
+    labels = [ts.strftime(lbl_fmt) for ts in df.index]
 
     fig, (ax1, ax2) = plt.subplots(
         2, 1, figsize=(10.5, 6.0), sharex=True, gridspec_kw={"height_ratios": [1.35, 1.0]}
     )
     fig.patch.set_facecolor("white")
 
-    # Top Panel: Price + 20 EMA + Upper/Lower Bollinger Bands
-    ax1.plot(x, df["close"].values, color="#0f172a", lw=1.6, label="30m Close")
+    # Top Panel: Price + 20 EMA + Bollinger Bands
+    ax1.plot(x, df["close"].values, color="#0f172a", lw=1.6, label=f"{TIMEFRAME} Close")
     ax1.plot(x, df["ema20"].values, color="#2563eb", lw=1.3, ls="--", label="EMA(20)")
     ax1.plot(x, df["upper"].values, color="#64748b", lw=1.0, alpha=0.8)
     ax1.plot(x, df["lower"].values, color="#64748b", lw=1.0, alpha=0.8)
     ax1.fill_between(x, df["lower"].values, df["upper"].values, color="#93c5fd", alpha=0.18, label="BB(20, 2 EMA)")
     ax1.set_title(
-        f"{hit_rec['symbol']} ({DATA_SEGMENT} 30m) — {hit_rec['alert_tier']} | "
-        f"BBW%: {hit_rec['bbw_pct']:.2f}% | Bar: {hit_rec['bar_30m_iso']} IST",
+        f"{hit_rec['symbol']} ({hit_rec['src_label']} {TIMEFRAME}) — {hit_rec['alert_tier']} | "
+        f"BBW%: {hit_rec['bbw_pct']:.2f}% | Bar: {hit_rec['bar_iso']}",
         fontsize=11, fontweight="bold", color="#b91c1c" if hit_rec["hit_100"] else "#c2410c",
     )
     ax1.set_ylabel("Price")
@@ -365,7 +451,6 @@ def save_bbw_plot(hit_rec, out_dir=PLOT_DIR):
     if df["low_100"].notna().any():
         ax2.plot(x, df["low_100"].values, color="#dc2626", lw=1.3, ls=":", label="100-Bar Low")
 
-    # Highlight latest compression bar
     ax2.scatter([x[-1]], [bbw_vals[-1]], color="#dc2626" if hit_rec["hit_100"] else "#ea580c", s=65, zorder=5)
     ax2.annotate(
         f"{bbw_vals[-1]:.2f}%",
@@ -378,7 +463,7 @@ def save_bbw_plot(hit_rec, out_dir=PLOT_DIR):
         arrowprops=dict(arrowstyle="->", color="#64748b", lw=0.8),
     )
     ax2.set_ylabel("BB Width (%)")
-    ax2.set_xlabel("30m Bars (IST)")
+    ax2.set_xlabel(f"{TIMEFRAME} Bars (IST)")
     ax2.grid(True, alpha=0.25)
     ax2.legend(loc="upper left", fontsize=8.5, frameon=True)
 
@@ -392,7 +477,8 @@ def save_bbw_plot(hit_rec, out_dir=PLOT_DIR):
     plt.tight_layout()
     safe_sym = hit_rec["symbol"].replace("&", "_").replace("/", "_")
     tag = "100L" if hit_rec["hit_100"] else "50L"
-    out_path = os.path.join(out_dir, f"{tag}_{safe_sym}_{hit_rec['bar_30m_iso'].replace(' ', '_').replace(':', '')}.png")
+    bar_slug = hit_rec["bar_iso"].replace(" ", "_").replace(":", "")
+    out_path = os.path.join(out_dir, f"{TIMEFRAME}_{tag}_{safe_sym}_{bar_slug}.png")
     fig.savefig(out_path, dpi=130)
     plt.close(fig)
     return out_path
@@ -406,14 +492,15 @@ def send_bbw_email(hits, bar_label, total_scanned):
     hits_50_only = [h for h in hits if not h["hit_100"]]
 
     subject = (
-        f"📉 30m BBW%(20,2 EMA) Squeeze | "
+        f"📉 {TIMEFRAME} BBW%(20,2 EMA) Squeeze [{DATA_SEGMENT}] | "
         f"100-Bar Low: {len(hits_100)} | 50-Bar Low: {len(hits_50_only)} - [{bar_label}] ({now_str})"
     )
 
-    headers = ["Symbol", "Alert", "BBW %", "Prev 50L", "Prev 100L", "Close", "EMA(20)", "Bias", "30m Bar"]
+    headers = ["Symbol", "Src", "Alert", "BBW %", "Prev 50L", "Prev 100L", "Close", "EMA(20)", "Bias", "Bar"]
     rows = [
         [
             h["symbol"],
+            h["src_label"],
             h["alert_tier"],
             f"{h['bbw_pct']:.2f}%",
             f"{h['prev_50_min']:.2f}%",
@@ -421,12 +508,12 @@ def send_bbw_email(hits, bar_label, total_scanned):
             f"{h['close']:.2f}",
             f"{h['ema20']:.2f}",
             h["ema_bias"],
-            h["bar_30m_iso"],
+            h["bar_iso"],
         ]
         for h in hits
     ]
 
-    plain_body = tabulate(rows, headers=headers, tablefmt="simple") if rows else "No 50-bar or 100-bar BBW% lows on this bar."
+    plain_body = tabulate(rows, headers=headers, tablefmt="simple") if rows else f"No 50-bar or 100-bar BBW% lows on {TIMEFRAME}."
     print(f"\n📊 {subject}\n{plain_body}\n", flush=True)
 
     if not SENDER_EMAIL or not RECEIVER_EMAIL or not APP_PASSWORD:
@@ -437,15 +524,15 @@ def send_bbw_email(hits, bar_label, total_scanned):
     syms_50 = ", ".join(h["symbol"] for h in hits_50_only) or "None"
 
     th_html = "".join(
-        f'<th style="background:#1e293b;color:#fff;padding:8px 12px;border:1px solid #cbd5e1;text-align:left;white-space:nowrap;font-size:14px;">{c}</th>'
+        f'<th style="background:#1e293b;color:#fff;padding:8px 11px;border:1px solid #cbd5e1;text-align:left;white-space:nowrap;font-size:14px;">{c}</th>'
         for c in headers
     )
     tr_html = []
     for idx, r in enumerate(rows):
-        is_100 = r[1] == "100-BAR LOW"
+        is_100 = r[2] == "100-BAR LOW"
         bg = "#fef2f2" if is_100 else ("#fff7ed" if idx % 2 == 0 else "#ffffff")
         tds = "".join(
-            f'<td style="padding:7px 12px;border:1px solid #cbd5e1;white-space:nowrap;font-size:14px;font-weight:{"700" if (i in (0,1,2)) else "400"};color:{"#b91c1c" if (i == 1 and is_100) else "#0f172a"};">{val}</td>'
+            f'<td style="padding:7px 11px;border:1px solid #cbd5e1;white-space:nowrap;font-size:14px;font-weight:{"700" if (i in (0,2,3)) else "400"};color:{"#b91c1c" if (i == 2 and is_100) else "#0f172a"};">{val}</td>'
             for i, val in enumerate(r)
         )
         tr_html.append(f'<tr style="background:{bg};">{tds}</tr>')
@@ -453,24 +540,30 @@ def send_bbw_email(hits, bar_label, total_scanned):
     table_html = (
         f'<div style="overflow-x:auto;margin:12px 0 18px 0;"><table style="border-collapse:collapse;font-family:Consolas,monospace;"><thead><tr>{th_html}</tr></thead><tbody>{"".join(tr_html)}</tbody></table></div>'
         if rows
-        else "<p style='color:#64748b;'>No stocks hit a 50-bar or 100-bar BBW% low on this 30m bar.</p>"
+        else f"<p style='color:#64748b;'>No stocks hit a 50-bar or 100-bar BBW% low on {TIMEFRAME}.</p>"
     )
 
-    # Inline top N tightest plots via CID
     inline_hits = hits[:MAX_INLINE_EMAIL_PLOTS]
     charts_html = ""
     if inline_hits:
-        charts_html = f"<p><strong>📈 Top {len(inline_hits)} Tightest BBW% Squeeze Charts (All {len(hits)} PNGs saved in GitHub Actions Artifacts):</strong></p>"
+        charts_html = f"<p><strong>📈 Top {len(inline_hits)} Tightest BBW% Squeeze Charts (All {len(hits)} PNGs uploaded to GitHub Actions Artifacts):</strong></p>"
         for i, h in enumerate(inline_hits):
             if h.get("plot_path") and os.path.exists(h["plot_path"]):
                 charts_html += f'<div style="margin-bottom:14px;"><img src="cid:bbw_plot_{i}" style="max-width:100%;border:1px solid #cbd5e1;border-radius:4px;" /></div>'
 
+    fallback_note = (
+        "<p style='font-size:12px;color:#64748b;'>* <code>NSE*</code> indicates automatic continuous NSE Spot fallback because the single near-month NFO contract had fewer than 120 bars for the 100-bar lookback.</p>"
+        if any(h["src_label"] == "NSE*" for h in hits)
+        else ""
+    )
+
     html_body = f"""
     <html>
     <body style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif;font-size:14px;color:#0f172a;">
-      <p style="font-size:16px;margin:0 0 6px 0;"><strong>📉 30m Bollinger BandWidth % (20, 2 EMA) Compression Scanner ({DATA_SEGMENT})</strong></p>
+      <p style="font-size:16px;margin:0 0 6px 0;"><strong>📉 {TIMEFRAME} Bollinger BandWidth % (20, 2 EMA) Compression Scanner ({DATA_SEGMENT})</strong></p>
       <p style="color:#475569;margin:0 0 12px 0;">
-        <strong>30m Bar:</strong> {bar_label} &nbsp;|&nbsp;
+        <strong>Timeframe:</strong> {TIMEFRAME} &nbsp;|&nbsp;
+        <strong>Bar:</strong> {bar_label} &nbsp;|&nbsp;
         <strong>Scanned:</strong> {total_scanned} &nbsp;|&nbsp;
         <strong>100-Bar Low:</strong> {len(hits_100)} &nbsp;|&nbsp;
         <strong>50-Bar Low Only:</strong> {len(hits_50_only)}
@@ -480,6 +573,7 @@ def send_bbw_email(hits, bar_label, total_scanned):
       <p style="margin:0 0 4px 0;"><strong>🟠 50-BAR LOW ({len(hits_50_only)}):</strong></p>
       <pre style="background:#fff7ed;border:1px solid #fed7aa;padding:8px;border-radius:4px;margin:0 0 12px 0;white-space:pre-wrap;">{syms_50}</pre>
       {table_html}
+      {fallback_note}
       {charts_html}
     </body>
     </html>
@@ -509,53 +603,63 @@ def send_bbw_email(hits, bar_label, total_scanned):
             with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30) as server:
                 server.login(SENDER_EMAIL, APP_PASSWORD)
                 server.send_message(msg_root)
-            print(f"✅ Email sent to {RECEIVER_EMAIL} (100L: {len(hits_100)}, 50L: {len(hits_50_only)})!", flush=True)
+            print(f"✅ Email sent to {RECEIVER_EMAIL} ({TIMEFRAME} | 100L: {len(hits_100)}, 50L: {len(hits_50_only)})!", flush=True)
             return
         except Exception as e:
             print(f"⚠️ Email attempt {attempt}/3 failed: {e}", flush=True)
             time.sleep(3)
 
 # ==============================================================================
-# 7. SCANNER EXECUTION & 30m MARKET CLOCK
+# 7. SCANNER EXECUTION & MULTI-TIMEFRAME CLOCK
 # ==============================================================================
-def get_expected_30m_bar_label(now_ist):
-    t = now_ist.time()
-    if t < dtime(9, 45):
+def get_expected_bar_label(now_ist):
+    if TIMEFRAME == "DAILY":
+        return now_ist.strftime("%Y-%m-%d") if now_ist.time() >= dtime(15, 25) else None
+
+    mins = TF_SETTINGS[TIMEFRAME]["minutes"]
+    first_close = (datetime.combine(now_ist.date(), dtime(9, 15)) + timedelta(minutes=mins)).time()
+    if now_ist.time() < first_close:
         return None
-    if t >= dtime(15, 30):
-        bar_start = now_ist.replace(hour=15, minute=15, second=0, microsecond=0)
+    if now_ist.time() >= dtime(15, 30):
+        # Last session bar start: 15:15 for 30m, 13:35 for 130m
+        last_start_mins = (9 * 60 + 15) + ((375 - 1) // mins) * mins
+        bar_start = now_ist.replace(hour=last_start_mins // 60, minute=last_start_mins % 60, second=0, microsecond=0)
     else:
         mins_since_open = (now_ist.hour * 60 + now_ist.minute) - (9 * 60 + 15)
-        completed = mins_since_open // TIMEFRAME_MINUTES
-        start_mins = (9 * 60 + 15) + (completed - 1) * TIMEFRAME_MINUTES
+        completed = mins_since_open // mins
+        start_mins = (9 * 60 + 15) + (completed - 1) * mins
         bar_start = now_ist.replace(hour=start_mins // 60, minute=start_mins % 60, second=0, microsecond=0)
     return bar_start.strftime("%Y-%m-%d %H:%M")
 
 def run_bbw_scanner(force_scan=False):
     now_ist = datetime.now(IST)
     memory = load_memory()
-    expected_30m = get_expected_30m_bar_label(now_ist)
+    mem_key = f"last_bar_{TIMEFRAME}_{DATA_SEGMENT}"
+    expected_bar = get_expected_bar_label(now_ist)
 
-    if not force_scan and expected_30m is not None:
-        if memory.get("last_scanned_30m_bar") == expected_30m:
-            print(f"ℹ️ 30m Bar [{expected_30m}] already scanned. Skipping.", flush=True)
+    if not force_scan and expected_bar is not None:
+        if memory.get(mem_key) == expected_bar:
+            print(f"ℹ️ {TIMEFRAME} Bar [{expected_bar}] already scanned. Skipping.", flush=True)
             return
 
     get_definedge_session_key()
     eq_map, fut_map = load_definedge_fno_tokens()
-    token_map = fut_map if DATA_SEGMENT == "NFO" else eq_map
-    symbols = sorted(token_map.keys())
+    symbols = sorted((fut_map if DATA_SEGMENT == "NFO" else eq_map).keys())
 
-    start_dt = (now_ist - timedelta(days=LOOKBACK_DAYS_1M)).replace(hour=9, minute=15, second=0, microsecond=0)
-    print(f"\n🔎 Scanning {len(symbols)} {DATA_SEGMENT} symbols on 30m BBW%(20, 2 EMA) [Target: {expected_30m or 'LATEST'}]...", flush=True)
+    lookback_days = TF_SETTINGS[TIMEFRAME]["lookback_days"]
+    start_dt = (now_ist - timedelta(days=lookback_days)).replace(hour=9, minute=15, second=0, microsecond=0)
+    print(
+        f"\n🔎 Scanning {len(symbols)} {DATA_SEGMENT} symbols on {TIMEFRAME} BBW%(20, 2 EMA) "
+        f"[Lookback: {lookback_days}d | Target: {expected_bar or 'LATEST'}]...",
+        flush=True,
+    )
 
     def _scan_one(sym):
-        info = token_map[sym]
         try:
-            df_1m = fetch_definedge_1m_chunked(DATA_SEGMENT, info["token"], start_dt, now_ist)
-            if df_1m.empty:
+            df_tf, src_lbl = load_tf_bars(sym, eq_map, fut_map, start_dt, now_ist)
+            if df_tf.empty:
                 return None
-            return evaluate_bbw_30m(sym, info["trading_symbol"], df_1m, now_ist)
+            return evaluate_bbw(sym, df_tf, src_lbl)
         except Exception as e:
             print(f"  ⚠️ Error on {sym}: {e}", flush=True)
             return None
@@ -563,19 +667,18 @@ def run_bbw_scanner(force_scan=False):
     with ThreadPoolExecutor(max_workers=14) as executor:
         raw_hits = [r for r in executor.map(_scan_one, symbols) if r is not None]
 
-    # Sort: 100-bar lows first, then tightest BBW% ascending
     hits = sorted(raw_hits, key=lambda x: (not x["hit_100"], x["bbw_pct"]))
-
-    # Generate plots for all triggered symbols
     for h in hits:
         h["plot_path"] = save_bbw_plot(h, out_dir=PLOT_DIR)
 
-    bar_used = expected_30m or (hits[0]["bar_30m_iso"] if hits else "LATEST")
-    if expected_30m:
-        memory["last_scanned_30m_bar"] = expected_30m
+    bar_used = expected_bar or (hits[0]["bar_iso"] if hits else "LATEST")
+    if expected_bar:
+        memory[mem_key] = expected_bar
         save_memory(memory)
 
-    print(f"📌 Found {len(hits)} squeezes (100L: {sum(h['hit_100'] for h in hits)}, 50L only: {sum(not h['hit_100'] for h in hits)}).", flush=True)
+    n100 = sum(h["hit_100"] for h in hits)
+    n50 = sum(not h["hit_100"] for h in hits)
+    print(f"📌 Found {len(hits)} squeezes on {TIMEFRAME} (100L: {n100}, 50L only: {n50}).", flush=True)
     if hits or force_scan:
         send_bbw_email(hits, bar_used, len(symbols))
 
@@ -586,10 +689,14 @@ def heartbeat_sleep(target_dt):
             break
         time.sleep(min(30.0, rem))
 
-def stay_awake_30m_clock():
+def stay_awake_clock():
     now_ist = datetime.now(IST)
-    session_mode = os.environ.get("SESSION_MODE", "AUTO").upper()
-    print(f"🕒 Starting 30m BBW%(20,2 EMA) Scanner at {now_ist.strftime('%Y-%m-%d %H:%M:%S IST')} (Mode: {session_mode}, Segment: {DATA_SEGMENT})", flush=True)
+    session_mode = os.environ.get("SESSION_MODE", "AUTO").strip().upper()
+    print(
+        f"🕒 Starting {TIMEFRAME} BBW%(20,2 EMA) Scanner at {now_ist.strftime('%Y-%m-%d %H:%M:%S IST')} "
+        f"(Mode: {session_mode} | Segment: {DATA_SEGMENT})",
+        flush=True,
+    )
 
     is_weekday = now_ist.weekday() < 5
     in_market_window = is_weekday and (dtime(9, 0) <= now_ist.time() <= dtime(15, 32))
@@ -599,9 +706,10 @@ def stay_awake_30m_clock():
         run_bbw_scanner(force_scan=True)
         return
 
-    session_cutoff = dtime(12, 48) if session_mode == "MORNING" else dtime(15, 32)
+    checkpoints = TF_SETTINGS[TIMEFRAME]["checkpoints"]
+    session_cutoff = dtime(12, 48) if (session_mode == "MORNING" and TIMEFRAME != "DAILY") else dtime(15, 32)
 
-    if now_ist.time() >= dtime(9, 45, 10):
+    if now_ist.time() >= checkpoints[0]:
         print("🚀 Running immediate startup pass...", flush=True)
         run_bbw_scanner(force_scan=True)
 
@@ -614,20 +722,20 @@ def stay_awake_30m_clock():
         today_date = now_ist.date()
         future_points = [
             IST.localize(datetime.combine(today_date, cp))
-            for cp in SCAN_CHECKPOINTS_IST
+            for cp in checkpoints
             if cp > now_ist.time() and cp <= session_cutoff
         ]
         if not future_points:
-            print(f"✅ All 30m checkpoints for {session_mode} completed.", flush=True)
+            print(f"✅ All {TIMEFRAME} checkpoints for {session_mode} completed.", flush=True)
             break
 
         next_dt = future_points[0]
         sleep_mins = round((next_dt - now_ist).total_seconds() / 60.0, 1)
-        print(f"💤 Sleeping {sleep_mins} min until next 30m checkpoint: {next_dt.strftime('%H:%M:%S IST')}...", flush=True)
+        print(f"💤 Sleeping {sleep_mins} min until next {TIMEFRAME} checkpoint: {next_dt.strftime('%H:%M:%S IST')}...", flush=True)
         heartbeat_sleep(next_dt)
 
-        print(f"\n🔔 30m Checkpoint reached at {datetime.now(IST).strftime('%H:%M:%S IST')}. Running scan...", flush=True)
+        print(f"\n🔔 {TIMEFRAME} Checkpoint reached at {datetime.now(IST).strftime('%H:%M:%S IST')}. Running scan...", flush=True)
         run_bbw_scanner(force_scan=False)
 
 if __name__ == "__main__":
-    stay_awake_30m_clock()
+    stay_awake_clock()
