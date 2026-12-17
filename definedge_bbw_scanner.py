@@ -72,8 +72,9 @@ BB_PERIOD = 20
 BB_STD_MULT = 2.0
 LOOKBACK_LOW_SHORT = 50
 LOOKBACK_LOW_LONG = 100
-MIN_BARS_FULL = BB_PERIOD + LOOKBACK_LOW_LONG   # 120 bars for full 100-bar low + EMA(20)
-MIN_BARS_SHORT = BB_PERIOD + LOOKBACK_LOW_SHORT # 70 bars minimum for 50-bar low
+PRICE_LOW_LOOKBACK = 100                         # Current Close must be > lowest Low of prior 100 bars
+MIN_BARS_FULL = BB_PERIOD + LOOKBACK_LOW_LONG    # 120 bars for full 100-bar BBW low + EMA(20)
+MIN_BARS_REQUIRED = max(BB_PERIOD + LOOKBACK_LOW_SHORT, PRICE_LOW_LOOKBACK + 1)
 
 PLOT_BARS_WINDOW = 120
 MAX_INLINE_EMAIL_PLOTS = 6
@@ -281,7 +282,6 @@ def fetch_definedge_daily(segment, token, start_dt, end_dt, now_ist):
             df = df[["open", "high", "low", "close", "volume"]].dropna()
             df = df[~df.index.duplicated(keep="last")]
 
-            # Exclude today's unfinished daily bar if scanned before 15:25 IST
             if now_ist.time() < dtime(15, 25):
                 df = df[df.index.date < now_ist.date()]
             return df
@@ -344,7 +344,6 @@ def load_tf_bars(sym, eq_map, fut_map, start_dt, now_ist):
     df_tf = _fetch_for(primary_seg, primary_info)
     src_label = primary_seg
 
-    # Single near-month NFO contracts often have <120 daily/130m bars; fall back to continuous NSE Spot
     if len(df_tf) < MIN_BARS_FULL and fallback_info is not None:
         df_fb = _fetch_for("NSE", fallback_info)
         if len(df_fb) > len(df_tf):
@@ -354,10 +353,19 @@ def load_tf_bars(sym, eq_map, fut_map, start_dt, now_ist):
     return df_tf, src_label
 
 def evaluate_bbw(symbol, df_tf, src_label):
-    if len(df_tf) < MIN_BARS_SHORT:
+    if len(df_tf) < MIN_BARS_REQUIRED:
         return None
 
     close = df_tf["close"].astype(float)
+    low = df_tf["low"].astype(float)
+
+    # New Price Condition: Current Close > Lowest Low of the preceding 100 bars
+    price_low_100 = low.shift(1).rolling(window=PRICE_LOW_LOOKBACK, min_periods=PRICE_LOW_LOOKBACK).min()
+    cur_close = float(close.iloc[-1])
+    cur_price_low_100 = float(price_low_100.iloc[-1])
+    if np.isnan(cur_price_low_100) or not (cur_close > cur_price_low_100):
+        return None
+
     ema20 = close.ewm(span=BB_PERIOD, adjust=False).mean()
     std20 = close.rolling(window=BB_PERIOD, min_periods=BB_PERIOD).std(ddof=0)
     upper = ema20 + BB_STD_MULT * std20
@@ -365,6 +373,7 @@ def evaluate_bbw(symbol, df_tf, src_label):
     bbw_pct = ((upper - lower) / ema20.replace(0.0, np.nan)) * 100.0
 
     df_tf = df_tf.copy()
+    df_tf["price_low_100"] = price_low_100
     df_tf["ema20"] = ema20
     df_tf["upper"] = upper
     df_tf["lower"] = lower
@@ -387,9 +396,9 @@ def evaluate_bbw(symbol, df_tf, src_label):
 
     prev_50_min = float(bbw_pct.iloc[-LOOKBACK_LOW_SHORT:-1].min())
     prev_100_min = float(bbw_pct.iloc[-LOOKBACK_LOW_LONG:-1].min()) if len(df_tf) >= MIN_BARS_FULL else np.nan
-    cur_close = float(close.iloc[-1])
     cur_ema = float(ema20.iloc[-1])
     ema_bias = "Above EMA20" if cur_close >= cur_ema else "Below EMA20"
+    pct_above_100l = ((cur_close - cur_price_low_100) / cur_price_low_100) * 100.0 if cur_price_low_100 > 0 else 0.0
     bar_label = (
         df_tf.index[-1].strftime("%Y-%m-%d")
         if TIMEFRAME == "DAILY"
@@ -404,6 +413,8 @@ def evaluate_bbw(symbol, df_tf, src_label):
         "hit_100": hit_100,
         "hit_50": hit_50,
         "close": round(cur_close, 2),
+        "price_low_100": round(cur_price_low_100, 2),
+        "pct_above_100l": round(pct_above_100l, 2),
         "ema20": round(cur_ema, 2),
         "upper": round(float(upper.iloc[-1]), 2),
         "lower": round(float(lower.iloc[-1]), 2),
@@ -415,7 +426,7 @@ def evaluate_bbw(symbol, df_tf, src_label):
     }
 
 # ==============================================================================
-# 5. PLOT GENERATOR (PRICE + BB(20, 2, EMA) & BBW % WITH 50 / 100 BAR LOWS)
+# 5. PLOT GENERATOR (PRICE + BB(20, 2, EMA) + 100B LOW & BBW % PANEL)
 # ==============================================================================
 def save_bbw_plot(hit_rec, out_dir=PLOT_DIR):
     os.makedirs(out_dir, exist_ok=True)
@@ -429,16 +440,18 @@ def save_bbw_plot(hit_rec, out_dir=PLOT_DIR):
     )
     fig.patch.set_facecolor("white")
 
-    # Top Panel: Price + 20 EMA + Bollinger Bands
+    # Top Panel: Price + 20 EMA + Bollinger Bands + 100-Bar Lowest Low
     ax1.plot(x, df["close"].values, color="#0f172a", lw=1.6, label=f"{TIMEFRAME} Close")
     ax1.plot(x, df["ema20"].values, color="#2563eb", lw=1.3, ls="--", label="EMA(20)")
     ax1.plot(x, df["upper"].values, color="#64748b", lw=1.0, alpha=0.8)
     ax1.plot(x, df["lower"].values, color="#64748b", lw=1.0, alpha=0.8)
     ax1.fill_between(x, df["lower"].values, df["upper"].values, color="#93c5fd", alpha=0.18, label="BB(20, 2 EMA)")
+    if df["price_low_100"].notna().any():
+        ax1.plot(x, df["price_low_100"].values, color="#15803d", lw=1.2, ls=":", label="100-Bar Lowest Low")
     ax1.set_title(
         f"{hit_rec['symbol']} ({hit_rec['src_label']} {TIMEFRAME}) — {hit_rec['alert_tier']} | "
-        f"BBW%: {hit_rec['bbw_pct']:.2f}% | Bar: {hit_rec['bar_iso']}",
-        fontsize=11, fontweight="bold", color="#b91c1c" if hit_rec["hit_100"] else "#c2410c",
+        f"BBW%: {hit_rec['bbw_pct']:.2f}% | +{hit_rec['pct_above_100l']:.1f}% > 100B Low | Bar: {hit_rec['bar_iso']}",
+        fontsize=10.5, fontweight="bold", color="#b91c1c" if hit_rec["hit_100"] else "#c2410c",
     )
     ax1.set_ylabel("Price")
     ax1.grid(True, alpha=0.25)
@@ -496,7 +509,7 @@ def send_bbw_email(hits, bar_label, total_scanned):
         f"100-Bar Low: {len(hits_100)} | 50-Bar Low: {len(hits_50_only)} - [{bar_label}] ({now_str})"
     )
 
-    headers = ["Symbol", "Src", "Alert", "BBW %", "Prev 50L", "Prev 100L", "Close", "EMA(20)", "Bias", "Bar"]
+    headers = ["Symbol", "Src", "Alert", "BBW %", "Prev 50L", "Prev 100L", "Close", "100B Low (+%)", "EMA(20)", "Bias", "Bar"]
     rows = [
         [
             h["symbol"],
@@ -506,6 +519,7 @@ def send_bbw_email(hits, bar_label, total_scanned):
             f"{h['prev_50_min']:.2f}%",
             f"{h['prev_100_min']:.2f}%" if h["prev_100_min"] is not None else "-",
             f"{h['close']:.2f}",
+            f"{h['price_low_100']:.2f} (+{h['pct_above_100l']:.1f}%)",
             f"{h['ema20']:.2f}",
             h["ema_bias"],
             h["bar_iso"],
@@ -513,7 +527,7 @@ def send_bbw_email(hits, bar_label, total_scanned):
         for h in hits
     ]
 
-    plain_body = tabulate(rows, headers=headers, tablefmt="simple") if rows else f"No 50-bar or 100-bar BBW% lows on {TIMEFRAME}."
+    plain_body = tabulate(rows, headers=headers, tablefmt="simple") if rows else f"No 50-bar or 100-bar BBW% lows above 100-bar price low on {TIMEFRAME}."
     print(f"\n📊 {subject}\n{plain_body}\n", flush=True)
 
     if not SENDER_EMAIL or not RECEIVER_EMAIL or not APP_PASSWORD:
@@ -540,7 +554,7 @@ def send_bbw_email(hits, bar_label, total_scanned):
     table_html = (
         f'<div style="overflow-x:auto;margin:12px 0 18px 0;"><table style="border-collapse:collapse;font-family:Consolas,monospace;"><thead><tr>{th_html}</tr></thead><tbody>{"".join(tr_html)}</tbody></table></div>'
         if rows
-        else f"<p style='color:#64748b;'>No stocks hit a 50-bar or 100-bar BBW% low on {TIMEFRAME}.</p>"
+        else f"<p style='color:#64748b;'>No stocks hit a 50-bar or 100-bar BBW% low with Close above 100-bar lowest low on {TIMEFRAME}.</p>"
     )
 
     inline_hits = hits[:MAX_INLINE_EMAIL_PLOTS]
@@ -563,6 +577,7 @@ def send_bbw_email(hits, bar_label, total_scanned):
       <p style="font-size:16px;margin:0 0 6px 0;"><strong>📉 {TIMEFRAME} Bollinger BandWidth % (20, 2 EMA) Compression Scanner ({DATA_SEGMENT})</strong></p>
       <p style="color:#475569;margin:0 0 12px 0;">
         <strong>Timeframe:</strong> {TIMEFRAME} &nbsp;|&nbsp;
+        <strong>Filter:</strong> Close &gt; Prev 100-Bar Low &nbsp;|&nbsp;
         <strong>Bar:</strong> {bar_label} &nbsp;|&nbsp;
         <strong>Scanned:</strong> {total_scanned} &nbsp;|&nbsp;
         <strong>100-Bar Low:</strong> {len(hits_100)} &nbsp;|&nbsp;
@@ -621,7 +636,6 @@ def get_expected_bar_label(now_ist):
     if now_ist.time() < first_close:
         return None
     if now_ist.time() >= dtime(15, 30):
-        # Last session bar start: 15:15 for 30m, 13:35 for 130m
         last_start_mins = (9 * 60 + 15) + ((375 - 1) // mins) * mins
         bar_start = now_ist.replace(hour=last_start_mins // 60, minute=last_start_mins % 60, second=0, microsecond=0)
     else:
@@ -650,7 +664,7 @@ def run_bbw_scanner(force_scan=False):
     start_dt = (now_ist - timedelta(days=lookback_days)).replace(hour=9, minute=15, second=0, microsecond=0)
     print(
         f"\n🔎 Scanning {len(symbols)} {DATA_SEGMENT} symbols on {TIMEFRAME} BBW%(20, 2 EMA) "
-        f"[Lookback: {lookback_days}d | Target: {expected_bar or 'LATEST'}]...",
+        f"[Close > 100B Low | Lookback: {lookback_days}d | Target: {expected_bar or 'LATEST'}]...",
         flush=True,
     )
 
