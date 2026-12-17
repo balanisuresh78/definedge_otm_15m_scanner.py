@@ -62,7 +62,9 @@ MEMORY_FILE = "bbw_scanner_memory.json"
 PLOT_DIR = "bbw_plots"
 
 # ==============================================================================
-# 2. STRATEGY & TIMEFRAME CONFIGURATION
+# 2. STRATEGY & TIMEFRAME CONFIGURATION (POST-DEC 7, 2026 TIMINGS)
+#    NFO Futures: 09:15 - 15:45 IST (390m -> 13 full 30m bars / 3 full 130m bars)
+#    NSE Spot:    09:15 - 15:30 IST continuous (CAS matching ends 15:45 IST)
 # ==============================================================================
 DATA_SEGMENT = os.environ.get("DATA_SEGMENT", "NFO").strip().upper()  # "NFO" or "NSE"
 RAW_TF = os.environ.get("TIMEFRAME", "30m").strip().upper()
@@ -79,6 +81,8 @@ MIN_BARS_REQUIRED = max(BB_PERIOD + LOOKBACK_LOW_SHORT, PRICE_LOW_LOOKBACK + 1)
 PLOT_BARS_WINDOW = 120
 MAX_INLINE_EMAIL_PLOTS = 6
 
+FINAL_INTRADAY_CP = dtime(15, 45, 10) if DATA_SEGMENT == "NFO" else dtime(15, 30, 10)
+
 TF_SETTINGS = {
     "30m": {
         "minutes": 30,
@@ -87,7 +91,7 @@ TF_SETTINGS = {
             dtime(9, 45, 10), dtime(10, 15, 10), dtime(10, 45, 10), dtime(11, 15, 10),
             dtime(11, 45, 10), dtime(12, 15, 10), dtime(12, 45, 10), dtime(13, 15, 10),
             dtime(13, 45, 10), dtime(14, 15, 10), dtime(14, 45, 10), dtime(15, 15, 10),
-            dtime(15, 30, 10),
+            FINAL_INTRADAY_CP,  # 15:45:10 for NFO (15:15-15:45) | 15:30:10 for NSE (15:15-15:30)
         ],
     },
     "130m": {
@@ -96,14 +100,14 @@ TF_SETTINGS = {
         "checkpoints": [
             dtime(11, 25, 10),  # Bar 1: 09:15 - 11:25
             dtime(13, 35, 10),  # Bar 2: 11:25 - 13:35
-            dtime(15, 30, 10),  # Bar 3: 13:35 - 15:30
+            FINAL_INTRADAY_CP,  # Bar 3: 13:35 - 15:45 (NFO) | 13:35 - 15:30 (NSE)
         ],
     },
     "DAILY": {
         "minutes": None,
         "lookback_days": 260,  # ~175 trading days -> full EMA(20) + 100-bar daily low
         "checkpoints": [
-            dtime(15, 31, 10),  # Post-close daily bar scan
+            dtime(15, 46, 10),  # Post 15:45 NFO close & NSE CAS matching
         ],
     },
 }
@@ -205,7 +209,7 @@ def load_definedge_fno_tokens():
     return eq_map, fut_map
 
 def fetch_definedge_1m_chunked(segment, token, start_dt, end_dt):
-    """Fetches 1m bars in <=20-day chunks for 30m and 130m resampling."""
+    """Fetches 1m bars in <=20-day chunks; keeps 09:15-15:44 for NFO and 09:15-15:29 for NSE."""
     parts = []
     cur = start_dt
     while cur < end_dt:
@@ -245,13 +249,14 @@ def fetch_definedge_1m_chunked(segment, token, start_dt, end_dt):
     if not parts:
         return pd.DataFrame()
     full = pd.concat(parts).sort_index()
-    return full[~full.index.duplicated(keep="last")].between_time("09:15", "15:29")
+    last_min = "15:44" if segment == "NFO" else "15:29"
+    return full[~full.index.duplicated(keep="last")].between_time("09:15", last_min)
 
 def fetch_definedge_daily(segment, token, start_dt, end_dt, now_ist):
-    """Fetches daily OHLCV bars in a single request and excludes incomplete live daily bars before 15:25 IST."""
+    """Fetches daily OHLCV bars and excludes incomplete live daily bars before 15:45 IST."""
     url = (
         f"https://data.definedgesecurities.com/sds/history/{segment}/{token}/day/"
-        f"{start_dt.strftime('%d%m%Y0000')}/{end_dt.strftime('%d%m%Y1530')}"
+        f"{start_dt.strftime('%d%m%Y0000')}/{end_dt.strftime('%d%m%Y1545')}"
     )
     for attempt in range(1, 3):
         session_key = get_definedge_session_key(force_refresh=(attempt > 1))
@@ -282,7 +287,7 @@ def fetch_definedge_daily(segment, token, start_dt, end_dt, now_ist):
             df = df[["open", "high", "low", "close", "volume"]].dropna()
             df = df[~df.index.duplicated(keep="last")]
 
-            if now_ist.time() < dtime(15, 25):
+            if now_ist.time() < dtime(15, 45):
                 df = df[df.index.date < now_ist.date()]
             return df
         except Exception:
@@ -292,7 +297,7 @@ def fetch_definedge_daily(segment, token, start_dt, end_dt, now_ist):
 # ==============================================================================
 # 4. RESAMPLING & BB(20, 2, EMA) WIDTH % EVALUATION (30m / 130m / DAILY)
 # ==============================================================================
-def resample_intraday_completed(df_1m, minutes, now_ist):
+def resample_intraday_completed(df_1m, minutes, now_ist, segment):
     if df_1m.empty:
         return pd.DataFrame()
     chunks = []
@@ -317,10 +322,11 @@ def resample_intraday_completed(df_1m, minutes, now_ist):
 
     out = pd.concat(chunks).sort_index()
     today_date = now_ist.date()
+    eod_h, eod_m = (15, 45) if segment == "NFO" else (15, 30)
     if (out.index.date == today_date).any():
         completed_mask = []
         for ts in out.index:
-            eod = ts.replace(hour=15, minute=30, second=0, microsecond=0)
+            eod = ts.replace(hour=eod_h, minute=eod_m, second=0, microsecond=0)
             close_dt = min(ts + timedelta(minutes=minutes), eod)
             completed_mask.append((ts.date() < today_date) or (now_ist >= close_dt))
         out = out[completed_mask]
@@ -339,7 +345,7 @@ def load_tf_bars(sym, eq_map, fut_map, start_dt, now_ist):
         if TIMEFRAME == "DAILY":
             return fetch_definedge_daily(seg, info["token"], start_dt, now_ist, now_ist)
         df_1m = fetch_definedge_1m_chunked(seg, info["token"], start_dt, now_ist)
-        return resample_intraday_completed(df_1m, cfg["minutes"], now_ist)
+        return resample_intraday_completed(df_1m, cfg["minutes"], now_ist, seg)
 
     df_tf = _fetch_for(primary_seg, primary_info)
     src_label = primary_seg
@@ -359,7 +365,7 @@ def evaluate_bbw(symbol, df_tf, src_label):
     close = df_tf["close"].astype(float)
     low = df_tf["low"].astype(float)
 
-    # New Price Condition: Current Close > Lowest Low of the preceding 100 bars
+    # Price Condition: Current Close > Lowest Low of the preceding 100 bars
     price_low_100 = low.shift(1).rolling(window=PRICE_LOW_LOOKBACK, min_periods=PRICE_LOW_LOOKBACK).min()
     cur_close = float(close.iloc[-1])
     cur_price_low_100 = float(price_low_100.iloc[-1])
@@ -440,7 +446,6 @@ def save_bbw_plot(hit_rec, out_dir=PLOT_DIR):
     )
     fig.patch.set_facecolor("white")
 
-    # Top Panel: Price + 20 EMA + Bollinger Bands + 100-Bar Lowest Low
     ax1.plot(x, df["close"].values, color="#0f172a", lw=1.6, label=f"{TIMEFRAME} Close")
     ax1.plot(x, df["ema20"].values, color="#2563eb", lw=1.3, ls="--", label="EMA(20)")
     ax1.plot(x, df["upper"].values, color="#64748b", lw=1.0, alpha=0.8)
@@ -457,7 +462,6 @@ def save_bbw_plot(hit_rec, out_dir=PLOT_DIR):
     ax1.grid(True, alpha=0.25)
     ax1.legend(loc="upper left", fontsize=8.5, frameon=True)
 
-    # Bottom Panel: BBW% + Rolling 50-bar Low + Rolling 100-bar Low
     bbw_vals = df["bbw_pct"].values
     ax2.plot(x, bbw_vals, color="#0284c7", lw=1.7, label="BB Width % ((U-L)/EMA20)")
     ax2.plot(x, df["low_50"].values, color="#ea580c", lw=1.2, ls="--", label="50-Bar Low")
@@ -629,14 +633,17 @@ def send_bbw_email(hits, bar_label, total_scanned):
 # ==============================================================================
 def get_expected_bar_label(now_ist):
     if TIMEFRAME == "DAILY":
-        return now_ist.strftime("%Y-%m-%d") if now_ist.time() >= dtime(15, 25) else None
+        return now_ist.strftime("%Y-%m-%d") if now_ist.time() >= dtime(15, 45) else None
 
     mins = TF_SETTINGS[TIMEFRAME]["minutes"]
+    session_close = dtime(15, 45) if DATA_SEGMENT == "NFO" else dtime(15, 30)
+    session_total_mins = 390 if DATA_SEGMENT == "NFO" else 375
+
     first_close = (datetime.combine(now_ist.date(), dtime(9, 15)) + timedelta(minutes=mins)).time()
     if now_ist.time() < first_close:
         return None
-    if now_ist.time() >= dtime(15, 30):
-        last_start_mins = (9 * 60 + 15) + ((375 - 1) // mins) * mins
+    if now_ist.time() >= session_close:
+        last_start_mins = (9 * 60 + 15) + ((session_total_mins - 1) // mins) * mins
         bar_start = now_ist.replace(hour=last_start_mins // 60, minute=last_start_mins % 60, second=0, microsecond=0)
     else:
         mins_since_open = (now_ist.hour * 60 + now_ist.minute) - (9 * 60 + 15)
@@ -712,8 +719,9 @@ def stay_awake_clock():
         flush=True,
     )
 
+    market_end = dtime(15, 48) if (DATA_SEGMENT == "NFO" or TIMEFRAME == "DAILY") else dtime(15, 32)
     is_weekday = now_ist.weekday() < 5
-    in_market_window = is_weekday and (dtime(9, 0) <= now_ist.time() <= dtime(15, 32))
+    in_market_window = is_weekday and (dtime(9, 0) <= now_ist.time() <= market_end)
 
     if session_mode == "SINGLE_RUN" or not in_market_window:
         print("⚡ Running immediate single-pass exploratory scan...", flush=True)
@@ -721,7 +729,7 @@ def stay_awake_clock():
         return
 
     checkpoints = TF_SETTINGS[TIMEFRAME]["checkpoints"]
-    session_cutoff = dtime(12, 48) if (session_mode == "MORNING" and TIMEFRAME != "DAILY") else dtime(15, 32)
+    session_cutoff = dtime(12, 48) if (session_mode == "MORNING" and TIMEFRAME != "DAILY") else market_end
 
     if now_ist.time() >= checkpoints[0]:
         print("🚀 Running immediate startup pass...", flush=True)
