@@ -1,13 +1,30 @@
-name: 30m BBW% (20,2 EMA) 50 & 100 Bar Low Scanner
+name: BBW% (20,2 EMA) 50 & 100 Bar Low Scanner (30m / 130m / Daily)
 
 on:
   schedule:
-    # Morning Session: 09:03 AM IST (03:33 UTC)
+    # Morning Session (30m default): 09:03 AM IST (03:33 UTC)
     - cron: '33 3 * * 1-5'
-    # Afternoon Session: 12:43 PM IST (07:13 UTC)
+    # Afternoon Session (30m default): 12:43 PM IST (07:13 UTC)
     - cron: '13 7 * * 1-5'
   workflow_dispatch:
     inputs:
+      timeframe:
+        description: 'Candle timeframe to scan'
+        required: false
+        default: '30m'
+        type: choice
+        options:
+          - 30m
+          - 130m
+          - DAILY
+      data_segment:
+        description: 'Segment to scan'
+        required: false
+        default: 'NFO'
+        type: choice
+        options:
+          - NFO
+          - NSE
       session_mode:
         description: 'Run mode (use SINGLE_RUN to explore immediately)'
         required: false
@@ -18,21 +35,13 @@ on:
           - AUTO
           - MORNING
           - AFTERNOON
-      data_segment:
-        description: 'Segment to scan'
-        required: false
-        default: 'NFO'
-        type: choice
-        options:
-          - NFO
-          - NSE
 
 concurrency:
-  group: definedge-30m-bbw-scanner
+  group: definedge-bbw-scanner-${{ github.event.inputs.timeframe || '30m' }}
   cancel-in-progress: false
 
 jobs:
-  scan-30m-bbw:
+  scan-bbw:
     runs-on: ubuntu-latest
     timeout-minutes: 360
 
@@ -40,13 +49,13 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Restore bbw_30m_memory.json from Cache
+      - name: Restore bbw_scanner_memory.json from Cache
         uses: actions/cache/restore@v4
         with:
-          path: bbw_30m_memory.json
-          key: bbw-30m-mem-${{ runner.os }}-${{ github.run_id }}
+          path: bbw_scanner_memory.json
+          key: bbw-scanner-mem-${{ runner.os }}-${{ github.run_id }}
           restore-keys: |
-            bbw-30m-mem-${{ runner.os }}-
+            bbw-scanner-mem-${{ runner.os }}-
 
       - name: Set Up Python 3.11
         uses: actions/setup-python@v5
@@ -58,7 +67,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install requests pandas numpy pyotp pytz tabulate matplotlib
 
-      - name: Run 30m BBW% Squeeze Scanner
+      - name: Run BBW% Squeeze Scanner
         env:
           TZ: Asia/Kolkata
           DEFINEDGE_API_TOKEN: ${{ secrets.DEFINEDGE_API_TOKEN }}
@@ -75,30 +84,33 @@ jobs:
           EMAIL_PASS: ${{ secrets.EMAIL_PASS }}
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            export SESSION_MODE="${{ inputs.session_mode }}"
+            export TIMEFRAME="${{ inputs.timeframe }}"
             export DATA_SEGMENT="${{ inputs.data_segment }}"
+            export SESSION_MODE="${{ inputs.session_mode }}"
           elif [ "${{ github.event.schedule }}" = "33 3 * * 1-5" ]; then
+            export TIMEFRAME="30m"
+            export DATA_SEGMENT="NFO"
             export SESSION_MODE="MORNING"
-            export DATA_SEGMENT="NFO"
           else
-            export SESSION_MODE="AFTERNOON"
+            export TIMEFRAME="30m"
             export DATA_SEGMENT="NFO"
+            export SESSION_MODE="AFTERNOON"
           fi
-          echo "Resolved SESSION_MODE=$SESSION_MODE | DATA_SEGMENT=$DATA_SEGMENT"
-          python definedge_30m_bbw_scanner.py
+          echo "Resolved TIMEFRAME=$TIMEFRAME | DATA_SEGMENT=$DATA_SEGMENT | SESSION_MODE=$SESSION_MODE"
+          python definedge_bbw_scanner.py
 
       - name: Upload BBW% Squeeze Plots as Artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: bbw-30m-plots-${{ github.run_id }}
+          name: bbw-plots-${{ github.run_id }}
           path: bbw_plots/
           if-no-files-found: ignore
           retention-days: 7
 
-      - name: Save bbw_30m_memory.json to Cache
+      - name: Save bbw_scanner_memory.json to Cache
         if: always()
         uses: actions/cache/save@v4
         with:
-          path: bbw_30m_memory.json
-          key: bbw-30m-mem-${{ runner.os }}-${{ github.run_id }}
+          path: bbw_scanner_memory.json
+          key: bbw-scanner-mem-${{ runner.os }}-${{ github.run_id }}
